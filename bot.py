@@ -54,7 +54,6 @@ LOG_DIR = os.path.join(DATA_DIR, "logs")
 REGISTRY_FILE = os.path.join(DATA_DIR, "files_registry.json")
 STATE_FILE = os.path.join(DATA_DIR, "host_state.json")
 OLD_EXPIRY_FILE = os.path.join(DATA_DIR, "file_expiry.json")
-REDIS_DATA_DIR = os.path.join(DATA_DIR, 'redis_data')
 
 os.makedirs(uploaded_files_dir, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -193,17 +192,6 @@ def answer(call, text=None):
 
 # ======================= الحالة والتخزين ======================= #
 reg_lock = threading.RLock()
-# ---- النسخ الاحتياطي (تيليجرام) ----
-BACKUP_CHAT_ID = int(os.environ.get('BACKUP_CHAT_ID') or ADMIN_ID)
-BACKUP_INTERVAL = 300            # نسخة دورية كل 5 دقائق إذا فيه ملفات شغالة
-BACKUP_DEBOUNCE = 20             # بعد أي تغيير ننتظر 20 ثانية ثم ننسخ
-BACKUP_MAX_BYTES = 19 * 1024 * 1024   # حد تحميل البوت من تيليجرام 20MB
-BACKUP_TAG = 'HOSTBACKUP'
-backup_dirty = threading.Event()
-backup_lock = threading.Lock()
-backup_enabled = threading.Event()    # لا ننسخ قبل نجاح الاستعادة (حتى لا نكتب فوق نسخة سليمة)
-last_backup_msg = [None]
-_BK_SKIP_DIRS = {'__pycache__', '.git', 'node_modules', '.cache'}
 registry = {}          # key -> بيانات الملف
 procs = {}             # key -> Popen
 last_out = {}          # key -> آخر خرج
@@ -232,7 +220,6 @@ def _atomic_write(path, obj):
 
 
 def save_registry():
-    backup_dirty.set()
     with reg_lock:
         try:
             _atomic_write(REGISTRY_FILE, registry)
@@ -241,7 +228,6 @@ def save_registry():
 
 
 def save_state():
-    backup_dirty.set()
     try:
         _atomic_write(STATE_FILE, {'approved': sorted(approved_users), 'admins': sorted(admins),
                                    'banned': sorted(banned_users)})
@@ -688,90 +674,6 @@ def ensure_known_dependencies(script_paths, key, chat_id):
     return len(failed) == 0, failed
 
 
-_redis_proc = None
-
-
-def _redis_alive(host='127.0.0.1', port=6379):
-    import socket
-    try:
-        with socket.create_connection((host, port), timeout=1) as sk:
-            sk.sendall(b'PING\r\n')
-            return b'PONG' in sk.recv(64)
-    except Exception:
-        return False
-
-
-def _find_redis_binary():
-    p = shutil.which('redis-server')
-    if p:
-        return p
-    try:
-        import redislite
-        exe = getattr(redislite, '__redis_executable__', None)
-        if exe and os.path.isfile(exe):
-            return exe
-    except Exception:
-        pass
-    try:
-        subprocess.run([sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check', 'redislite'],
-                       capture_output=True, text=True, timeout=900)
-        import redislite
-        importlib.reload(redislite)
-        exe = getattr(redislite, '__redis_executable__', None)
-        if exe and os.path.isfile(exe):
-            return exe
-    except Exception as ex:
-        log.warning("redislite install failed: %s", ex)
-    return None
-
-
-def resolve_redis_url(url):
-    """إذا REDIS_URL (مثل redis.railway.internal) ما يشتغل/ما ينحل اسمه، نرجع لـ Redis محلي بدل ما يطيح البوت."""
-    from urllib.parse import urlparse
-    import socket
-    local = 'redis://127.0.0.1:6379'
-    if not url:
-        return local
-    try:
-        u = urlparse(url)
-        host, port = u.hostname, (u.port or 6379)
-        if host in (None, '127.0.0.1', 'localhost'):
-            return url or local
-        with socket.create_connection((host, port), timeout=3):
-            pass
-        return url
-    except Exception as ex:
-        log.warning("REDIS_URL غير قابل للاتصال (%s) -> استخدام Redis محلي", ex)
-        return local
-
-
-def ensure_redis(url='redis://127.0.0.1:6379'):
-    global _redis_proc
-    from urllib.parse import urlparse
-    u = urlparse(url)
-    host, port = (u.hostname or '127.0.0.1'), (u.port or 6379)
-    if host not in ('127.0.0.1', 'localhost'):
-        return True, ''
-    if _redis_alive(host, port):
-        return True, ''
-    exe = _find_redis_binary()
-    if not exe:
-        return False, 'Redis غير مثبت على السيرفر ولم أستطع تثبيته تلقائياً (جرّب: apt install redis-server)'
-    try:
-        os.makedirs(REDIS_DATA_DIR, exist_ok=True)
-        _redis_proc = subprocess.Popen(
-            [exe, '--port', str(port), '--bind', '127.0.0.1', '--dir', REDIS_DATA_DIR,
-             '--appendonly', 'yes', '--save', '60', '1', '--daemonize', 'no'],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    except Exception as ex:
-        return False, f'تعذر تشغيل Redis: {ex}'
-    for _ in range(40):
-        if _redis_alive(host, port):
-            return True, ''
-        time.sleep(0.25)
-    return False, 'Redis بدأ لكنه لا يستجيب'
-
-
 def ensure_ffmpeg():
     if shutil.which('ffmpeg'):
         return None
@@ -1194,20 +1096,9 @@ def start_file(key, reset_expiry=False, mode='user'):
         env.setdefault('MKL_NUM_THREADS', '1')
         env.setdefault('ORT_DISABLE_ALL_SPINNING', '1')
         env.setdefault('PYTHONMALLOC', 'malloc')
-        env['REDIS_URL'] = resolve_redis_url(env.get('REDIS_URL'))
         ff = ensure_ffmpeg()
         if ff:
             env['PATH'] = ff + os.pathsep + env.get('PATH', '')
-        try:
-            needs_redis = 'redis' in _extract_import_modules(find_py_files(cwd))
-        except Exception:
-            needs_redis = False
-        if needs_redis:
-            rok, rerr = ensure_redis(env['REDIS_URL'])
-            if not rok:
-                send_with_emoji(owner, "فشل تشغيل Redis: " + html.escape(rerr), E['cross'])
-                return False
-
         if HAVE_PTY:
             master, slave = pty.openpty()
             try:
@@ -1889,7 +1780,6 @@ def bot_control_cb(call):
         m.add(btn("إيقاف البوت مؤقتاً", callback_data='stop_bot_main', emoji_key='cross', style="danger"))
     else:
         m.add(btn("تشغيل البوت", callback_data='start_bot_main', emoji_key='fire', style="success"))
-    m.add(btn("نسخة احتياطية الآن", callback_data='backup_now', emoji_key='gem', style="success"))
     m.add(btn("رجوع", callback_data='back_to_main', emoji_key='arrow', style="primary"))
     running = sum(1 for k in registry if is_running(k))
     tedit(call.message,
@@ -2123,189 +2013,6 @@ def handle_file(message):
         send_with_emoji(cid, f"خطأ: {html.escape(str(ex))}", E['cross'])
 
 
-# ======================= النسخ الاحتياطي والاستعادة (عبر تيليجرام) ======================= #
-def make_backup_zip(include_archives=True):
-    """نسخة من الملفات الشغالة فقط (want_running) + المستخدمين."""
-    with reg_lock:
-        keys = [k for k, e in registry.items() if e.get('want_running')]
-        reg_copy = {k: dict(registry[k]) for k in keys}
-    meta = {'time': time.time(), 'registry': reg_copy,
-            'state': {'approved': sorted(approved_users), 'admins': sorted(admins),
-                      'banned': sorted(banned_users)}}
-    path = os.path.join(DATA_DIR, 'backup_tmp.zip')
-    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
-        z.writestr('meta.json', json.dumps(meta, ensure_ascii=False))
-        for k in keys:
-            wd = get_work_dir(k)
-            e = reg_copy[k]
-            arch = e.get('archive_rel')
-            for root, dirs, files in os.walk(wd):
-                dirs[:] = [d for d in dirs if d not in _BK_SKIP_DIRS]
-                for f in files:
-                    if f.endswith('.pyc'):
-                        continue
-                    full = os.path.join(root, f)
-                    if (not include_archives and e.get('kind') == 'zip'
-                            and os.path.dirname(full) == wd and f == arch):
-                        continue
-                    try:
-                        z.write(full, 'files/' + os.path.relpath(full, uploaded_files_dir))
-                    except Exception:
-                        pass
-    return path, len(keys)
-
-
-def do_backup(manual=False):
-    """يرجع (نجح؟, رسالة)."""
-    if not backup_lock.acquire(blocking=False):
-        return False, "نسخة احتياطية قيد التنفيذ"
-    try:
-        backup_dirty.clear()
-        path, n = make_backup_zip(True)
-        if os.path.getsize(path) > BACKUP_MAX_BYTES:
-            path, n = make_backup_zip(False)
-        size = os.path.getsize(path)
-        if size > BACKUP_MAX_BYTES:
-            log.warning("backup too large: %s bytes", size)
-            if manual or not getattr(do_backup, 'warned', False):
-                do_backup.warned = True
-                tsend(ADMIN_ID, f"⚠️ حجم النسخة الاحتياطية ({size // 1048576}MB) أكبر من حد تيليجرام (19MB). "
-                                f"قلّل حجم الملفات الشغالة (مثل النماذج/قواعد البيانات الكبيرة).")
-            return False, f"الحجم كبير ({size // 1048576}MB)"
-        caption = f"{BACKUP_TAG} files={n} {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-        with open(path, 'rb') as f:
-            msg = bot.send_document(BACKUP_CHAT_ID, f, visible_file_name='host_backup.zip',
-                                    caption=caption, disable_notification=True)
-        try:
-            bot.pin_chat_message(BACKUP_CHAT_ID, msg.message_id, disable_notification=True)
-        except Exception as ex:
-            log.warning("pin backup failed: %s", ex)
-        old = last_backup_msg[0]
-        last_backup_msg[0] = msg.message_id
-        if old and old != msg.message_id:
-            try:
-                bot.delete_message(BACKUP_CHAT_ID, old)
-            except Exception:
-                pass
-        log.info("backup done: %d running files, %d KB", n, size // 1024)
-        return True, f"{n} ملف شغال، {size // 1024}KB"
-    except Exception as ex:
-        log_exc('do_backup')
-        return False, str(ex)
-    finally:
-        backup_lock.release()
-        try:
-            os.remove(os.path.join(DATA_DIR, 'backup_tmp.zip'))
-        except Exception:
-            pass
-
-
-def restore_backup():
-    """يرجّع الملفات الناقصة من آخر نسخة مثبتة. يرجع True إذا القراءة نجحت (حتى لو ما فيه نسخة)."""
-    for attempt in range(3):
-        try:
-            chat = bot.get_chat(BACKUP_CHAT_ID)
-            pm = getattr(chat, 'pinned_message', None)
-            if not pm or not getattr(pm, 'document', None) or not (pm.caption or '').startswith(BACKUP_TAG):
-                log.info("no backup found in chat %s", BACKUP_CHAT_ID)
-                return True
-            last_backup_msg[0] = pm.message_id
-            fi = bot.get_file(pm.document.file_id)
-            data = bot.download_file(fi.file_path)
-            tmp = os.path.join(DATA_DIR, 'restore_tmp.zip')
-            with open(tmp, 'wb') as f:
-                f.write(data)
-            restored = []
-            base = os.path.realpath(uploaded_files_dir)
-            with zipfile.ZipFile(tmp) as z:
-                meta = json.loads(z.read('meta.json').decode('utf-8'))
-                names = z.namelist()
-                for k, e in meta.get('registry', {}).items():
-                    if k in registry and os.path.isdir(get_work_dir(k)):
-                        continue  # موجود محلياً
-                    prefix = f'files/work_{k}/'
-                    for name in names:
-                        if not name.startswith(prefix) or name.endswith('/'):
-                            continue
-                        target = os.path.realpath(os.path.join(uploaded_files_dir, name[len('files/'):]))
-                        if not target.startswith(base + os.sep):
-                            continue
-                        os.makedirs(os.path.dirname(target), exist_ok=True)
-                        with open(target, 'wb') as out:
-                            out.write(z.read(name))
-                    registry[k] = e
-                    restored.append(k)
-                st = meta.get('state', {})
-                approved_users.update(int(x) for x in st.get('approved', []))
-                admins.update(int(x) for x in st.get('admins', []))
-                banned_users.update(st.get('banned', []))
-            os.remove(tmp)
-            admins.add(ADMIN_ID)
-            approved_users.add(ADMIN_ID)
-            if restored:
-                save_registry()
-                save_state()
-            log.info("restored %d files from backup: %s", len(restored), restored)
-            return True
-        except Exception:
-            log_exc(f'restore_backup attempt {attempt + 1}')
-            time.sleep(5)
-    return False
-
-
-def backup_loop():
-    last = 0.0
-    while True:
-        try:
-            time.sleep(5)
-            if not backup_enabled.is_set():
-                continue
-            now = time.time()
-            any_running = any(e.get('want_running') for e in list(registry.values()))
-            if backup_dirty.is_set() and now - last >= BACKUP_DEBOUNCE:
-                do_backup()
-                last = time.time()
-            elif any_running and now - last >= BACKUP_INTERVAL:
-                do_backup()
-                last = time.time()
-        except Exception:
-            log_exc('backup_loop')
-
-
-def _verify_backup_readable():
-    try:
-        pm = bot.get_chat(BACKUP_CHAT_ID).pinned_message
-        return bool(pm and pm.document and (pm.caption or '').startswith(BACKUP_TAG))
-    except Exception:
-        return False
-
-
-@bot.message_handler(commands=['backup'])
-def backup_cmd(message):
-    if not is_admin(message.from_user.id):
-        return
-    backup_enabled.set()
-    ok, info = do_backup(manual=True)
-    if not ok:
-        tsend(message.chat.id, f"❌ فشلت النسخة الاحتياطية: {html.escape(info)}")
-        return
-    if _verify_backup_readable():
-        tsend(message.chat.id, f"✅ تمت النسخة الاحتياطية ({html.escape(info)}) وتأكدت أنها قابلة للاستعادة بعد أي إعادة تشغيل.")
-    else:
-        tsend(message.chat.id, "⚠️ أرسلت النسخة لكن ما قدرت أقرأها كرسالة مثبتة، فالاستعادة ممكن تفشل. "
-                               "الحل: أنشئ قناة خاصة، أضف البوت مشرفاً (نشر + تثبيت)، وضع معرفها بمتغير BACKUP_CHAT_ID.")
-
-
-@bot.callback_query_handler(func=lambda c: c.data == 'backup_now')
-def backup_now_cb(call):
-    answer(call, "💾 جاري النسخ...")
-    if not is_admin(call.from_user.id):
-        return
-    message = call.message
-    message.from_user = call.from_user
-    backup_cmd(message)
-
-
 # ======================= الإقلاع ======================= #
 def boot():
     load_state()
@@ -2314,11 +2021,6 @@ def boot():
         log.info("found old running processes for %s -> restarting under supervision", list(orphans))
         kill_orphans(orphans)
     load_registry()
-    if restore_backup():
-        backup_enabled.set()
-    else:
-        log.error("تعذرت قراءة النسخة الاحتياطية؛ النسخ التلقائي موقوف حتى لا تُستبدل بنسخة فارغة. استخدم /backup بعد التأكد")
-        tsend(ADMIN_ID, "⚠️ تعذرت قراءة النسخة الاحتياطية عند الإقلاع. أوقفت النسخ التلقائي مؤقتاً. جرّب /backup يدوياً.")
     migrate_old(set(orphans.keys()))
     for key in list(registry):
         registry[key].setdefault('restarts', [])
@@ -2326,7 +2028,6 @@ def boot():
     _last_oom[0] = oom_count()
     threading.Thread(target=check_expired_files, daemon=True, name='expiry').start()
     threading.Thread(target=resume_all, daemon=True, name='resume').start()
-    threading.Thread(target=backup_loop, daemon=True, name='backup').start()
     threading.Thread(target=mem_guard_loop, daemon=True, name='memguard').start()
 
 
